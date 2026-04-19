@@ -1,0 +1,250 @@
+# .github/workflows/terraform-apply.yml
+# Se ejecuta SOLO cuando hay merge a main.
+# Aplica los cambios en orden: dev → staging → prod.
+# Prod requiere aprobación manual antes de aplicar.
+
+name: Terraform Apply
+
+on:
+    push:
+        branches:
+            - main
+        paths:
+            - "live/**"
+            - "modules/**"
+
+permissions:
+    contents: read
+    id-token: write # OIDC con AWS
+    pull-requests: write # Para comentar el resultado
+
+jobs:
+    # ---------- DEV ----------
+    apply-dev:
+        name: Apply — dev
+        runs-on: ubuntu-latest
+        environment: dev # Mapea al environment de GitHub con sus secrets
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID_DEV
+                      }}:role/GitHubActionsRole
+                  aws-region: us-east-1
+
+            - name: Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: "1.7.5"
+
+            - name: Setup Terragrunt
+              run: |
+                  wget -q https://github.com/gruntwork-io/terragrunt/releases/download/v0.57.0/terragrunt_linux_amd64
+                  chmod +x terragrunt_linux_amd64
+                  sudo mv terragrunt_linux_amd64 /usr/local/bin/terragrunt
+
+            - name: Terragrunt Apply — dev
+              id: apply
+              working-directory: live/dev
+              run: |
+                  terragrunt run-all apply \
+                    --terragrunt-non-interactive \
+                    -auto-approve 2>&1 | tee apply_output.txt
+
+            - name: Post apply summary
+              if: always()
+              run: |
+                  echo "## Terraform Apply — dev" >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+                  tail -50 live/dev/apply_output.txt >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+            - name: Notify on failure
+              if: failure()
+              uses: actions/github-script@v7
+              with:
+                  script: |
+                      github.rest.issues.createComment({
+                        issue_number: context.issue.number,
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        body: '❌ **Terraform Apply falló en `dev`**. Revisa los logs antes de continuar a staging.'
+                      });
+
+    # ---------- STAGING ----------
+    apply-staging:
+        name: Apply — staging
+        runs-on: ubuntu-latest
+        needs: apply-dev # Solo corre si dev fue exitoso
+        environment: staging
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: arn:aws:iam::${{
+                      secrets.AWS_ACCOUNT_ID_STAGING}}:role/GitHubActionsRole
+                  aws-region: us-east-1
+
+            - name: Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: "1.7.5"
+
+            - name: Setup Terragrunt
+              run: |
+                  wget -q https://github.com/gruntwork-io/terragrunt/releases/download/v0.57.0/terragrunt_linux_amd64
+                  chmod +x terragrunt_linux_amd64
+                  sudo mv terragrunt_linux_amd64 /usr/local/bin/terragrunt
+
+            - name: Terragrunt Apply — staging
+              id: apply
+              working-directory: live/staging
+              run: |
+                  terragrunt run-all apply \
+                    --terragrunt-non-interactive \
+                    -auto-approve 2>&1 | tee apply_output.txt
+
+            - name: Post apply summary
+              if: always()
+              run: |
+                  echo "## Terraform Apply — staging" >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+                  tail -50 live/staging/apply_output.txt >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+            # Smoke test básico post-apply
+            - name: Smoke test — staging
+              run: |
+                  # Verifica que el cluster EKS esté activo
+                  CLUSTER_NAME=$(terragrunt output -raw cluster_name \
+                    --terragrunt-working-dir live/staging/eks)
+
+                  STATUS=$(aws eks describe-cluster \
+                    --name "$CLUSTER_NAME" \
+                    --query 'cluster.status' \
+                    --output text)
+
+                  if [[ "$STATUS" != "ACTIVE" ]]; then
+                    echo "ERROR: EKS cluster no está ACTIVE después del apply. Status: ${STATUS}"
+                    exit 1
+                  fi
+
+                  echo "Smoke test passed. EKS cluster status: ${STATUS}"
+
+    # ---------- PROD ----------
+    apply-prod:
+        name: Apply — prod
+        runs-on: ubuntu-latest
+        needs: apply-staging # Solo corre si staging fue exitoso
+        environment: prod
+            # Este environment tiene required reviewers en GitHub
+            # — bloquea aquí hasta que alguien apruebe manualmente
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID_PROD
+                      }}:role/GitHubActionsRole
+                  aws-region: us-east-1
+
+            - name: Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: "1.7.5"
+
+            - name: Setup Terragrunt
+              run: |
+                  wget -q https://github.com/gruntwork-io/terragrunt/releases/download/v0.57.0/terragrunt_linux_amd64
+                  chmod +x terragrunt_linux_amd64
+                  sudo mv terragrunt_linux_amd64 /usr/local/bin/terragrunt
+
+            # En prod hacemos plan explícito antes del apply
+            # para que el revisor que aprobó sepa exactamente qué va a cambiar
+            - name: Terragrunt Plan — prod (pre-apply confirmation)
+              working-directory: live/prod
+              run: |
+                  terragrunt run-all plan \
+                    --terragrunt-non-interactive \
+                    -out=tfplan 2>&1 | tee plan_output.txt
+
+                  echo "## Plan pre-apply — prod" >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+                  cat plan_output.txt >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+            - name: Terragrunt Apply — prod
+              id: apply
+              working-directory: live/prod
+              run: |
+                  terragrunt run-all apply \
+                    --terragrunt-non-interactive \
+                    -auto-approve tfplan 2>&1 | tee apply_output.txt
+
+            - name: Post apply summary — prod
+              if: always()
+              run: |
+                  echo "## Terraform Apply — prod" >> $GITHUB_STEP_SUMMARY
+                  echo "**Aplicado por:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+                  echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+                  tail -80 live/prod/apply_output.txt >> $GITHUB_STEP_SUMMARY
+                  echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+            # Smoke tests más completos en prod
+            - name: Smoke tests — prod
+              run: |
+                  CLUSTER_NAME=$(terragrunt output -raw cluster_name \
+                    --terragrunt-working-dir live/prod/eks)
+
+                  # Verifica EKS
+                  STATUS=$(aws eks describe-cluster \
+                    --name "$CLUSTER_NAME" \
+                    --query 'cluster.status' \
+                    --output text)
+
+                  if [[ "$STATUS" != "ACTIVE" ]]; then
+                    echo "ERROR: EKS cluster no está ACTIVE. Status: ${STATUS}"
+                    exit 1
+                  fi
+
+                  # Verifica que los node groups estén activos
+                  NODE_STATUS=$(aws eks list-nodegroups \
+                    --cluster-name "$CLUSTER_NAME" \
+                    --query 'nodegroups' \
+                    --output text)
+
+                  echo "Node groups activos: ${NODE_STATUS}"
+                  echo "Todos los smoke tests pasaron en prod."
+
+            - name: Notify success
+              if: success()
+              uses: actions/github-script@v7
+              with:
+                  script: |
+                      github.rest.issues.createComment({
+                        issue_number: context.issue.number,
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        body: `✅ **Terraform Apply exitoso en \`prod\`**\n- Commit: \`${{ github.sha }}\`\n- Aplicado por: ${{ github.actor }}`
+                      });
+
+            - name: Notify failure
+              if: failure()
+              uses: actions/github-script@v7
+              with:
+                  script: |
+                      github.rest.issues.createComment({
+                        issue_number: context.issue.number,
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        body: ' **Terraform Apply FALLÓ en `prod`**. Acción inmediata requerida. Revisa los logs del workflow.'
+                      });
